@@ -101,8 +101,8 @@ def cox_r_survival_bootstrap(start, stop, event, covariates, dataset, ties, pati
     """Fits a Cox PH model with R's `survival::coxph`, then refits it on
     `nbootstraps` patient-level bootstrap resamples run in parallel.
 
-    The resamples are run with `boot::boot(parallel = "multicore")`, over
-    `n_cores` forked R processes (Linux/macOS only). `boot` resamples a
+    The resamples are run with `boot::boot(parallel = "snow")`, which starts
+    `n_cores` fresh R worker processes for each call. `boot` resamples a
     one-row-per-patient table, and each drawn patient keeps all its rows,
     like the `survivalgpu` bootstrap.
 
@@ -142,11 +142,16 @@ def cox_r_survival_bootstrap(start, stop, event, covariates, dataset, ties, pati
     ro.r(f"""
         rows_by_patient <- split(seq_len(nrow(dataset)), dataset${patient})
         patients_df <- data.frame(id = seq_along(rows_by_patient))
-        cox_boot_fun <- function(p, i) {{
-            boot_data <- dataset[unlist(rows_by_patient[p$id[i]], use.names = FALSE), ]
-            coef(coxph({surv} ~ {covariate_formula}, data = boot_data, ties = '{ties}'))
-        }}
-        boot_res <- boot(patients_df, cox_boot_fun, R = {int(nbootstraps)}, parallel = "multicore", ncpus = n_cores)
+        cox_boot_fun <- local({{
+            dataset <- dataset
+            rows_by_patient <- rows_by_patient
+            function(p, i) {{
+                library(survival)
+                boot_data <- dataset[unlist(rows_by_patient[p$id[i]], use.names = FALSE), ]
+                coef(coxph({surv} ~ {covariate_formula}, data = boot_data, ties = '{ties}'))
+            }}
+        }})
+        boot_res <- boot(patients_df, cox_boot_fun, R = {int(nbootstraps)}, parallel = "snow", ncpus = n_cores)
         boot_ok <- is.numeric(boot_res$t) && !anyNA(boot_res$t)
     """)
     time_stop = time.time()
@@ -551,7 +556,7 @@ def run_cox_experiment(
     beta_candidates,
     package_device_dtype_list,
     nbootstraps=0,
-    batchsize=0,
+    batchsize_list=[0],
     n_iterations=3,
     max_time=365,
     seed=None,
@@ -629,7 +634,7 @@ def run_cox_experiment(
             dtype        = dtype,
         )
 
-    for n_patients, (n_constant, n_time_dep) in itertools.product(n_patients_list, covariate_combination):
+    for n_patients, (n_constant, n_time_dep), batchsize in itertools.product(n_patients_list, covariate_combination, batchsize_list):
         t_sim_start = time.time()
         dataset, covariate_names, true_betas = simulate_random_cox_dataset(
             n_patients, n_constant, n_time_dep, beta_candidates, rng, max_time=max_time
